@@ -1,0 +1,72 @@
+#!/bin/bash
+# Script to tile 4 Brave browser profile windows into a 2x2 grid
+
+DISPLAY="${DISPLAY:-:1}"
+export DISPLAY
+
+get_geometry() {
+  local res=""
+  if command -v xdpyinfo >/dev/null 2>&1; then
+    res=$(xdpyinfo -display "$DISPLAY" 2>/dev/null | awk '/dimensions:/ {print $2}')
+  fi
+  if [ -z "$res" ] && command -v xrandr >/dev/null 2>&1; then
+    res=$(xrandr --display "$DISPLAY" 2>/dev/null | grep '\*' | awk '{print $1}' | head -n1)
+  fi
+  if [ -z "$res" ] && [ -n "$MAX_RES" ]; then
+    res="$MAX_RES"
+  fi
+  if [ -z "$res" ]; then
+    res="1920x1080"
+  fi
+  echo "$res"
+}
+
+res=$(get_geometry)
+SCREEN_W=${res%x*}
+SCREEN_H=${res#*x}
+
+[ -z "$SCREEN_W" ] || [ "$SCREEN_W" -lt 640 ] && SCREEN_W=1920
+[ -z "$SCREEN_H" ] || [ "$SCREEN_H" -lt 480 ] && SCREEN_H=1080
+
+W_LEFT=$((SCREEN_W / 2))
+W_RIGHT=$((SCREEN_W - W_LEFT))
+H_TOP=$((SCREEN_H / 2))
+H_BOTTOM=$((SCREEN_H - H_TOP))
+
+if ! command -v wmctrl >/dev/null 2>&1; then
+  echo "wmctrl is not installed."
+  exit 1
+fi
+
+# Retrieve all Brave/Chromium window IDs
+win_ids=($(wmctrl -lx | grep -iE 'brave|chromium' | awk '{print $1}'))
+
+if [ ${#win_ids[@]} -lt 4 ]; then
+  echo "Found ${#win_ids[@]} Brave windows (expected 4). Tiling available windows..."
+fi
+
+# Quadrant 1: Top-Left (0, 0)
+if [ -n "${win_ids[0]}" ]; then
+  wmctrl -i -r "${win_ids[0]}" -b remove,maximized_vert,maximized_horz 2>/dev/null
+  wmctrl -i -r "${win_ids[0]}" -e "0,0,0,${W_LEFT},${H_TOP}" 2>/dev/null
+fi
+
+# Quadrant 2: Top-Right (W_LEFT, 0)
+if [ -n "${win_ids[1]}" ]; then
+  wmctrl -i -r "${win_ids[1]}" -b remove,maximized_vert,maximized_horz 2>/dev/null
+  wmctrl -i -r "${win_ids[1]}" -e "0,${W_LEFT},0,${W_RIGHT},${H_TOP}" 2>/dev/null
+fi
+
+# Quadrant 3: Bottom-Left (0, H_TOP)
+if [ -n "${win_ids[2]}" ]; then
+  wmctrl -i -r "${win_ids[2]}" -b remove,maximized_vert,maximized_horz 2>/dev/null
+  wmctrl -i -r "${win_ids[2]}" -e "0,0,${H_TOP},${W_LEFT},${H_BOTTOM}" 2>/dev/null
+fi
+
+# Quadrant 4: Bottom-Right (W_LEFT, H_TOP)
+if [ -n "${win_ids[3]}" ]; then
+  wmctrl -i -r "${win_ids[3]}" -b remove,maximized_vert,maximized_horz 2>/dev/null
+  wmctrl -i -r "${win_ids[3]}" -e "0,${W_LEFT},${H_TOP},${W_RIGHT},${H_BOTTOM}" 2>/dev/null
+fi
+
+echo "Tiled ${#win_ids[@]} windows across ${SCREEN_W}x${SCREEN_H} screen (2x2 grid)."

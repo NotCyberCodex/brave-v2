@@ -1,0 +1,186 @@
+#!/bin/bash
+set -e
+
+BIN=/usr/bin/brave-browser
+
+# Determine mode: default is quad profile mode unless explicitly disabled
+QUAD_PROFILE="${QUAD_PROFILE:-true}"
+
+# Wayland check
+if [ "${PIXELFLUX_WAYLAND,,}" == "true" ]; then
+  WAYLAND="--ozone-platform=wayland"
+else
+  WAYLAND="--ozone-platform=x11"
+fi
+
+# Pelorus accessibility
+if [ "${PELORUS,,}" == "true" ]; then
+  ACCESSIBILITY="--force-renderer-accessibility"
+fi
+
+# -----------------------------------------------------------------------------
+# Single window mode (legacy behavior)
+# -----------------------------------------------------------------------------
+if [ "${QUAD_PROFILE,,}" == "false" ] || [ "${QUAD_PROFILE}" == "0" ] || [ "${PROFILES}" == "1" ]; then
+  echo "Starting Brave in single-window maximized mode..."
+  if pgrep brave > /dev/null 2>&1; then
+    rm -f "$HOME/.config/BraveSoftware/Brave-Browser/Singleton*" 2>/dev/null || true
+  fi
+
+  exec ${BIN} \
+    --no-first-run \
+    --no-sandbox \
+    --password-store=basic \
+    --simulate-outdated-no-au='Tue, 31 Dec 2099 23:59:59 GMT' \
+    --start-maximized \
+    ${WAYLAND} \
+    --user-data-dir \
+    ${ACCESSIBILITY} \
+    "$@" > /dev/null 2>&1
+fi
+
+# -----------------------------------------------------------------------------
+# Quad profile mode: 4 different profiles tiled in a 2x2 grid
+# -----------------------------------------------------------------------------
+echo "Starting Brave in 4-profile quad-window layout (2x2 grid)..."
+
+DISPLAY="${DISPLAY:-:1}"
+export DISPLAY
+
+# Wait for display
+for i in $(seq 1 30); do
+  if xdpyinfo -display "$DISPLAY" >/dev/null 2>&1 || xrandr --display "$DISPLAY" >/dev/null 2>&1; then
+    break
+  fi
+  sleep 0.5
+done
+
+# Clean up stale locks for all profiles
+rm -f /config/profiles/profile*/Singleton* 2>/dev/null || true
+rm -f "$HOME/.config/BraveSoftware/Brave-Browser/Singleton*" 2>/dev/null || true
+
+# Prepare profile directories
+mkdir -p /config/profiles/profile1 \
+         /config/profiles/profile2 \
+         /config/profiles/profile3 \
+         /config/profiles/profile4
+
+get_res() {
+  local res=""
+  if command -v xdpyinfo >/dev/null 2>&1; then
+    res=$(xdpyinfo -display "$DISPLAY" 2>/dev/null | awk '/dimensions:/ {print $2}')
+  fi
+  if [ -z "$res" ] && command -v xrandr >/dev/null 2>&1; then
+    res=$(xrandr --display "$DISPLAY" 2>/dev/null | grep '\*' | awk '{print $1}' | head -n1)
+  fi
+  if [ -z "$res" ] && [ -n "$MAX_RES" ]; then
+    res="$MAX_RES"
+  fi
+  if [ -z "$res" ]; then
+    res="1920x1080"
+  fi
+  echo "$res"
+}
+
+res=$(get_res)
+SCREEN_W=${res%x*}
+SCREEN_H=${res#*x}
+[ -z "$SCREEN_W" ] || [ "$SCREEN_W" -lt 640 ] && SCREEN_W=1920
+[ -z "$SCREEN_H" ] || [ "$SCREEN_H" -lt 480 ] && SCREEN_H=1080
+
+W_LEFT=$((SCREEN_W / 2))
+W_RIGHT=$((SCREEN_W - W_LEFT))
+H_TOP=$((SCREEN_H / 2))
+H_BOTTOM=$((SCREEN_H - H_TOP))
+
+BASE_FLAGS=(
+  --no-first-run
+  --no-default-browser-check
+  --no-sandbox
+  --password-store=basic
+  --simulate-outdated-no-au='Tue, 31 Dec 2099 23:59:59 GMT'
+  --disable-dev-shm-usage
+  --ozone-platform=x11
+)
+
+if [ "${PELORUS,,}" == "true" ]; then
+  BASE_FLAGS+=("${ACCESSIBILITY}")
+fi
+
+# Optional distinct URLs for each profile
+URL1="${BRAVE_URL_1:-${BRAVE_URL:-}}"
+URL2="${BRAVE_URL_2:-${BRAVE_URL:-}}"
+URL3="${BRAVE_URL_3:-${BRAVE_URL:-}}"
+URL4="${BRAVE_URL_4:-${BRAVE_URL:-}}"
+
+# If additional args were passed on CLI, append them
+EXTRA_ARGS=("$@")
+
+# 1. Top-Left (Quadrant 1)
+${BIN} "${BASE_FLAGS[@]}" \
+  --user-data-dir=/config/profiles/profile1 \
+  --window-position=0,0 \
+  --window-size="${W_LEFT},${H_TOP}" \
+  "${EXTRA_ARGS[@]}" ${URL1} >/dev/null 2>&1 &
+PID1=$!
+sleep 1
+
+# 2. Top-Right (Quadrant 2)
+${BIN} "${BASE_FLAGS[@]}" \
+  --user-data-dir=/config/profiles/profile2 \
+  --window-position="${W_LEFT},0" \
+  --window-size="${W_RIGHT},${H_TOP}" \
+  "${EXTRA_ARGS[@]}" ${URL2} >/dev/null 2>&1 &
+PID2=$!
+sleep 1
+
+# 3. Bottom-Left (Quadrant 3)
+${BIN} "${BASE_FLAGS[@]}" \
+  --user-data-dir=/config/profiles/profile3 \
+  --window-position="0,${H_TOP}" \
+  --window-size="${W_LEFT},${H_BOTTOM}" \
+  "${EXTRA_ARGS[@]}" ${URL3} >/dev/null 2>&1 &
+PID3=$!
+sleep 1
+
+# 4. Bottom-Right (Quadrant 4)
+${BIN} "${BASE_FLAGS[@]}" \
+  --user-data-dir=/config/profiles/profile4 \
+  --window-position="${W_LEFT},${H_TOP}" \
+  --window-size="${W_RIGHT},${H_BOTTOM}" \
+  "${EXTRA_ARGS[@]}" ${URL4} >/dev/null 2>&1 &
+PID4=$!
+
+# Give windows time to map, then align/tile via wmctrl
+(
+  sleep 3
+  if [ -x /usr/local/bin/tile-quad-profiles ]; then
+    /usr/local/bin/tile-quad-profiles || true
+  fi
+) &
+
+# Dynamic display resize watcher:
+# If client connects or changes screen resolution in Selkies, automatically retile.
+(
+  last_res=$(get_res)
+  while true; do
+    sleep 3
+    if ! pgrep -f "brave-browser.*profile" >/dev/null 2>&1; then
+      break
+    fi
+    curr_res=$(get_res)
+    if [ "$curr_res" != "$last_res" ]; then
+      last_res="$curr_res"
+      if [ -x /usr/local/bin/tile-quad-profiles ]; then
+        /usr/local/bin/tile-quad-profiles || true
+      fi
+    fi
+  done
+) &
+
+# Keep supervisor running as long as any profile process is alive
+while pgrep -f "brave-browser.*profile" >/dev/null 2>&1; do
+  sleep 2
+done
+
+echo "All profile windows closed. Exiting."
